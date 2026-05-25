@@ -40,9 +40,19 @@ public class ConfirmCallbackHandler : ICallbackHandler
             arguments = payload[(separatorIndex + 1)..];
         }
         var command = _commands.FindById(commandId);
-        if (command == null)
+        // Security (H1): the confirm path must only dispatch commands that explicitly
+        // opted into confirmation. Otherwise a crafted callback_data could trigger any
+        // command (including non-confirmable ones) via this handler. Reject anything
+        // that is not an IConfirmableCommand without executing.
+        if (command is not IConfirmableCommand confirmable)
         {
-            try { await ctx.Bot.AnswerCallbackQuery(ctx.Query.Id, cancellationToken: ctx.CancellationToken); } catch { }
+            try
+            {
+                await ctx.Bot.AnswerCallbackQuery(ctx.Query.Id,
+                    "Команда недоступна для подтверждения",
+                    cancellationToken: ctx.CancellationToken);
+            }
+            catch { }
             return;
         }
 
@@ -74,14 +84,7 @@ public class ConfirmCallbackHandler : ICallbackHandler
 
         var commandCtx = CreateCommandContext(ctx, arguments);
 
-        if (command is IConfirmableCommand confirmable)
-        {
-            await confirmable.ExecuteConfirmedAsync(commandCtx);
-        }
-        else
-        {
-            await command.ExecuteAsync(commandCtx);
-        }
+        await confirmable.ExecuteConfirmedAsync(commandCtx);
 
         if (ctx.MessageId.HasValue)
         {

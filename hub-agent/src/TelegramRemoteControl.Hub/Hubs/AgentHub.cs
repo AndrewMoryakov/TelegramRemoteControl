@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Options;
 using TelegramRemoteControl.Hub.Data;
@@ -15,6 +17,9 @@ public class AgentHub : Hub<IAgentHubClient>, IAgentHubServer
     private readonly PairingAttemptTracker _pairingAttempts;
     private readonly ILogger<AgentHub> _logger;
     private readonly string _hubApiKey;
+    private readonly bool _hubKeyConfigured;
+    private readonly byte[] _hubApiKeyBytes;
+    private readonly bool _isDevelopment;
     private readonly int _agentTokenTtlDays;
     private readonly int _pairingMaxFailuresPerMinute;
 
@@ -28,25 +33,58 @@ public class AgentHub : Hub<IAgentHubClient>, IAgentHubServer
         _pairingAttempts = pairingAttempts;
         _logger = logger;
         _hubApiKey = hubSettings.Value.ApiKey;
+        _hubKeyConfigured = !string.IsNullOrWhiteSpace(_hubApiKey);
+        _hubApiKeyBytes = _hubKeyConfigured ? Encoding.UTF8.GetBytes(_hubApiKey) : Array.Empty<byte>();
+        _isDevelopment = string.Equals(
+            Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT"),
+            "Development", StringComparison.OrdinalIgnoreCase);
         _agentTokenTtlDays = hubSettings.Value.AgentTokenTtlDays;
         _pairingMaxFailuresPerMinute = hubSettings.Value.PairingMaxFailuresPerMinute;
     }
 
     public override Task OnConnectedAsync()
     {
-        if (!string.IsNullOrWhiteSpace(_hubApiKey))
+        var http = Context.GetHttpContext();
+
+        // Fail-CLOSED: if no hub key is configured, reject the connection — unless
+        // running in Development, where we allow it with a loud warning.
+        if (!_hubKeyConfigured)
         {
-            var http = Context.GetHttpContext();
-            var provided = http?.Request.Headers["X-Hub-Key"].ToString() ?? string.Empty;
-            if (provided != _hubApiKey)
+            if (!_isDevelopment)
             {
-                _logger.LogWarning("Unauthorized SignalR connection attempt from {IP}",
+                _logger.LogError(
+                    "HubSettings:ApiKey is NOT configured. Rejecting SignalR agent connection from {IP} (fail-closed). " +
+                    "Configure HubSettings:ApiKey to allow agents to connect.",
                     http?.Connection.RemoteIpAddress);
                 Context.Abort();
                 return Task.CompletedTask;
             }
+
+            _logger.LogWarning(
+                "HubSettings:ApiKey is NOT configured. Allowing UNAUTHENTICATED SignalR agent connection from {IP} " +
+                "because ASPNETCORE_ENVIRONMENT=Development. This is INSECURE — never run like this in production.",
+                http?.Connection.RemoteIpAddress);
+            return base.OnConnectedAsync();
         }
+
+        var provided = http?.Request.Headers["X-Hub-Key"].ToString() ?? string.Empty;
+        if (!FixedTimeEquals(provided, _hubApiKeyBytes))
+        {
+            _logger.LogWarning("Unauthorized SignalR connection attempt from {IP}",
+                http?.Connection.RemoteIpAddress);
+            Context.Abort();
+            return Task.CompletedTask;
+        }
+
         return base.OnConnectedAsync();
+    }
+
+    private static bool FixedTimeEquals(string provided, byte[] expected)
+    {
+        // Null/empty provided value is handled by GetBytes returning an empty array;
+        // FixedTimeEquals returns false on length mismatch without short-circuiting.
+        var providedBytes = Encoding.UTF8.GetBytes(provided ?? string.Empty);
+        return CryptographicOperations.FixedTimeEquals(providedBytes, expected);
     }
 
     public async Task RegisterAgent(string credential, AgentInfo info)
