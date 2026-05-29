@@ -28,38 +28,20 @@ public class AiChatExecutor : ICommandExecutor
             };
         }
 
-        string? tempFile = null;
         try
         {
-            // Write prompt to temp file to avoid shell escaping issues
-            tempFile = Path.Combine(Path.GetTempPath(), $"claude-prompt-{Guid.NewGuid()}.txt");
-            await File.WriteAllTextAsync(tempFile, command.Arguments, Encoding.UTF8, ct);
-
-            // Build arguments
-            var args = new StringBuilder();
-            args.Append("--print --output-format json");
-            args.Append($" --max-turns {_settings.MaxTurns}");
-            if (!string.IsNullOrWhiteSpace(_settings.Model))
-                args.Append($" --model \"{_settings.Model}\"");
-
-            // Resume session if sessionId provided
-            string? sessionId = null;
-            command.Parameters?.TryGetValue("sessionId", out sessionId);
-            if (!string.IsNullOrEmpty(sessionId))
-                args.Append($" --resume \"{sessionId}\"");
-
-            // Use cmd.exe /c type to pipe file content to claude
-            var cmdArgs = $"/c type \"{tempFile}\" | \"{_settings.CliPath}\" {args}";
-
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(_settings.TimeoutSeconds));
             var linkedToken = timeoutCts.Token;
 
             using var process = new Process();
-            process.StartInfo = new ProcessStartInfo
+            // Launch the CLI executable directly (no cmd.exe shell). Each argument is
+            // passed as a discrete ArgumentList entry so that no user-controlled value
+            // (CliPath, Model, sessionId) is interpolated into a shell command string.
+            var psi = new ProcessStartInfo
             {
-                FileName = "cmd.exe",
-                Arguments = cmdArgs,
+                FileName = _settings.CliPath,
+                RedirectStandardInput = true,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false,
@@ -68,7 +50,34 @@ public class AiChatExecutor : ICommandExecutor
                 StandardErrorEncoding = Encoding.UTF8
             };
 
+            psi.ArgumentList.Add("--print");
+            psi.ArgumentList.Add("--output-format");
+            psi.ArgumentList.Add("json");
+            psi.ArgumentList.Add("--max-turns");
+            psi.ArgumentList.Add(_settings.MaxTurns.ToString());
+            if (!string.IsNullOrWhiteSpace(_settings.Model))
+            {
+                psi.ArgumentList.Add("--model");
+                psi.ArgumentList.Add(_settings.Model);
+            }
+
+            // Resume session if sessionId provided
+            string? sessionId = null;
+            command.Parameters?.TryGetValue("sessionId", out sessionId);
+            if (!string.IsNullOrEmpty(sessionId))
+            {
+                psi.ArgumentList.Add("--resume");
+                psi.ArgumentList.Add(sessionId);
+            }
+
+            process.StartInfo = psi;
+
             process.Start();
+
+            // Feed the prompt to the CLI via standard input (previously piped through
+            // `cmd.exe /c type tempFile`). This keeps the data out of any shell string.
+            await process.StandardInput.WriteAsync(command.Arguments.AsMemory(), linkedToken);
+            process.StandardInput.Close();
 
             var stdoutTask = process.StandardOutput.ReadToEndAsync(linkedToken);
             var stderrTask = process.StandardError.ReadToEndAsync(linkedToken);
@@ -158,13 +167,6 @@ public class AiChatExecutor : ICommandExecutor
                 Success = false,
                 ErrorMessage = $"AI запрос отменен по таймауту ({_settings.TimeoutSeconds}с)"
             };
-        }
-        finally
-        {
-            if (tempFile != null)
-            {
-                try { File.Delete(tempFile); } catch { /* ignore */ }
-            }
         }
     }
 }

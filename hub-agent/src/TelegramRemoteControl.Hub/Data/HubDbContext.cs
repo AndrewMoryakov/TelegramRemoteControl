@@ -422,7 +422,7 @@ public class HubDbContext
         if (!columns.Contains("IsAuthorized"))
         {
             var alter = conn.CreateCommand();
-            alter.CommandText = "ALTER TABLE Users ADD COLUMN IsAuthorized INTEGER NOT NULL DEFAULT 1";
+            alter.CommandText = "ALTER TABLE Users ADD COLUMN IsAuthorized INTEGER NOT NULL DEFAULT 0";
             await alter.ExecuteNonQueryAsync();
         }
     }

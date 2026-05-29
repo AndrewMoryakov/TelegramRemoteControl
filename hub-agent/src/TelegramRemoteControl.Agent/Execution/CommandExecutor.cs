@@ -45,7 +45,7 @@ public class CommandExecutor
             [CommandType.AgentConfig]  = new AgentConfigExecutor(ai, settingsPath),
             [CommandType.ClipboardGet] = new ClipboardGetExecutor(),
             [CommandType.ClipboardSet] = new ClipboardSetExecutor(),
-            [CommandType.FileUpload]   = new FileUploadExecutor(),
+            [CommandType.FileUpload]   = new FileUploadExecutor(agentSettings),
             [CommandType.ScreenRecord] = new ScreenRecordExecutor(),
             [CommandType.Media]        = new MediaExecutor(),
         };

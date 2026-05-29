@@ -1,6 +1,7 @@
 using Telegram.Bot;
 using Telegram.Bot.Types.Enums;
 using Telegram.Bot.Types.ReplyMarkups;
+using TelegramRemoteControl.BotService;
 using TelegramRemoteControl.BotService.Menu;
 using TelegramRemoteControl.Shared.Protocol;
 
@@ -43,9 +44,26 @@ public class KillCommand : ProxyCommandBase, IConfirmableCommand
             cancellationToken: ctx.CancellationToken);
     }
 
-    public Task ExecuteConfirmedAsync(CommandContext ctx)
+    public async Task ExecuteConfirmedAsync(CommandContext ctx)
     {
-        return base.ExecuteAsync(ctx);
+        // Security (H1/BL-12): revalidate the kill target before executing. The PID
+        // arrives through client-controlled confirm callback data, so confirm that it
+        // is a valid integer AND still present in the cached process list for the
+        // currently selected device — mirroring ProcCallbackHandler.HandleKillAsync.
+        if (!TryGetPid(ctx.Arguments, out var pid))
+        {
+            await ctx.ReplyWithBack("❌ Укажите PID: `/kill 1234`");
+            return;
+        }
+
+        var agentId = (await ctx.Hub.GetSelectedDevice(ctx.UserId))?.AgentId;
+        if (!ProcessCache.TryGet(ctx.UserId, agentId, out var items) || items.All(p => p.Pid != pid))
+        {
+            await ctx.ReplyWithMenu("❌ Список устарел, повторите /processes");
+            return;
+        }
+
+        await base.ExecuteAsync(ctx);
     }
 
     protected override bool ValidateArguments(CommandContext ctx, out string? errorMessage)
