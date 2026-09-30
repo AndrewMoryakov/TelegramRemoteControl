@@ -88,45 +88,30 @@ public class AgentService : BackgroundService
 
         _connection.Closed += ex =>
         {
-            _logger.LogWarning(ex, "Connection to Hub closed");
+            // Fires once the automatic-reconnect budget is exhausted. SignalR never
+            // retries on its own after this — the watchdog in the loop below does.
+            _logger.LogWarning(ex, "Connection to Hub closed. Watchdog will reconnect");
             return Task.CompletedTask;
         };
 
-        // Connect + Register with retry. Both operations are in the same loop so that
-        // a failed RegisterAgent tears the connection down and we start fresh, instead
-        // of sitting in a connected-but-unregistered state (zombie heartbeat).
-        while (!stoppingToken.IsCancellationRequested)
-        {
-            try
-            {
-                await _connection.StartAsync(stoppingToken);
-                _logger.LogInformation("Connected to Hub at {HubUrl}", _settings.HubUrl);
-                await RegisterAgent(credential, stoppingToken);
-                break;
-            }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                return;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Connect+Register failed. Retrying in 5s...");
-                try { await _connection.StopAsync(stoppingToken); } catch { /* best effort */ }
-                await Task.Delay(5000, stoppingToken);
-            }
-        }
+        if (!await ConnectAndRegisterAsync(stoppingToken))
+            return;
 
-        // Heartbeat loop
-        var agentInfo = BuildAgentInfo();
+        // Heartbeat + reconnect watchdog loop
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
                 await Task.Delay(TimeSpan.FromSeconds(_settings.HeartbeatIntervalSeconds), stoppingToken);
                 _readyForHeartbeat.Wait(stoppingToken);
-                if (_connection.State == HubConnectionState.Connected)
+                if (_connection.State == HubConnectionState.Disconnected)
                 {
-                    await _connection.InvokeAsync("Heartbeat", agentInfo, stoppingToken);
+                    await RestartConnectionAsync(stoppingToken);
+                }
+                else if (_connection.State == HubConnectionState.Connected)
+                {
+                    // Rebuilt every tick: after pairing, AgentId switches from MachineName to the token.
+                    await _connection.InvokeAsync("Heartbeat", BuildAgentInfo(), stoppingToken);
                 }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -137,6 +122,59 @@ public class AgentService : BackgroundService
             {
                 _logger.LogWarning(ex, "Heartbeat failed");
             }
+        }
+    }
+
+    // Connect + Register with retry. Both operations are in the same loop so that
+    // a failed RegisterAgent tears the connection down and we start fresh, instead
+    // of sitting in a connected-but-unregistered state (zombie heartbeat).
+    // Returns false only when the service is stopping.
+    private async Task<bool> ConnectAndRegisterAsync(CancellationToken ct)
+    {
+        var delay = TimeSpan.FromSeconds(5);
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await _connection!.StartAsync(ct);
+                _logger.LogInformation("Connected to Hub at {HubUrl}", _settings.HubUrl);
+                // Re-read every attempt: the startup pairing code is replaced by the token after ReceiveToken.
+                await RegisterAgent(GetCredential(), ct);
+                return true;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return false;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Connect+Register failed. Retrying in {Delay}s...", delay.TotalSeconds);
+                try { await _connection!.StopAsync(ct); } catch { /* best effort */ }
+                try { await Task.Delay(delay, ct); } catch (OperationCanceledException) { return false; }
+                delay = TimeSpan.FromSeconds(Math.Min(delay.TotalSeconds * 2, 60));
+            }
+        }
+        return false;
+    }
+
+    // Watchdog: once automatic reconnect gives up, the connection stays Disconnected
+    // forever while the process keeps running, so the service manager never restarts
+    // it and the agent is offline until a manual restart. Re-run connect+register.
+    private async Task RestartConnectionAsync(CancellationToken ct)
+    {
+        // A pairing-triggered reconnect owns the connection right now — let it finish.
+        if (!await _reconnectLock.WaitAsync(0, ct))
+            return;
+        try
+        {
+            if (_connection!.State != HubConnectionState.Disconnected)
+                return;
+            _logger.LogWarning("Hub connection is down. Reconnecting...");
+            await ConnectAndRegisterAsync(ct);
+        }
+        finally
+        {
+            _reconnectLock.Release();
         }
     }
 
